@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 )
 
 const tombstoneValue = "__tombstone__"
@@ -18,6 +19,7 @@ type LSMTree struct {
 	levels   [][]string
 	seq      int
 	readers  map[string]*SSTable
+	mu       sync.RWMutex
 }
 
 func NewLSMTree(baseDir string, r int) (*LSMTree, error) {
@@ -39,6 +41,8 @@ func (t *LSMTree) Insert(key, value string) error {
 	if t == nil {
 		return fmt.Errorf("lsm tree is nil")
 	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	prev, ok := t.memtable[key]
 	if ok {
 		t.memSize -= len(key) + len(prev)
@@ -46,7 +50,7 @@ func (t *LSMTree) Insert(key, value string) error {
 	t.memtable[key] = value
 	t.memSize += len(key) + len(value)
 	if t.memSize >= t.c0 {
-		return t.Flush()
+		return t.flushLocked()
 	}
 	return nil
 }
@@ -55,6 +59,8 @@ func (t *LSMTree) Get(key string) (string, bool, error) {
 	if t == nil {
 		return "", false, fmt.Errorf("lsm tree is nil")
 	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
 	if val, ok := t.memtable[key]; ok {
 		if val == tombstoneValue {
 			return "", false, nil
@@ -86,6 +92,8 @@ func (t *LSMTree) RangeScan(keyFrom, keyTo string) ([]KV, error) {
 	if t == nil {
 		return nil, fmt.Errorf("lsm tree is nil")
 	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
 	merged := make(map[string]string)
 	for key, value := range t.memtable {
 		if key >= keyFrom && key < keyTo {
@@ -133,6 +141,15 @@ func (t *LSMTree) Delete(key string) error {
 }
 
 func (t *LSMTree) Flush() error {
+	if t == nil {
+		return fmt.Errorf("lsm tree is nil")
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.flushLocked()
+}
+
+func (t *LSMTree) flushLocked() error {
 	if len(t.memtable) == 0 {
 		return nil
 	}
