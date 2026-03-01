@@ -8,14 +8,11 @@ import (
 	"sync"
 )
 
-const tombstoneValue = "__tombstone__"
-
 type LSMTree struct {
 	baseDir  string
 	r        int
 	c0       int
-	memtable map[string]string
-	memSize  int
+	memtable *Memtable
 	levels   [][]string
 	seq      int
 	readers  map[string]*SSTable
@@ -30,7 +27,7 @@ func NewLSMTree(baseDir string, r int) (*LSMTree, error) {
 		baseDir:  baseDir,
 		r:        r,
 		c0:       10 * 1024 * 1024,
-		memtable: map[string]string{},
+		memtable: New(),
 		levels:   [][]string{},
 		seq:      0,
 		readers:  map[string]*SSTable{},
@@ -43,13 +40,8 @@ func (t *LSMTree) Insert(key, value string) error {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	prev, ok := t.memtable[key]
-	if ok {
-		t.memSize -= len(key) + len(prev)
-	}
-	t.memtable[key] = value
-	t.memSize += len(key) + len(value)
-	if t.memSize >= t.c0 {
+	t.memtable.Put(key, []byte(value))
+	if t.memtable.ByteSize() >= t.c0 {
 		return t.flushLocked()
 	}
 	return nil
@@ -61,11 +53,11 @@ func (t *LSMTree) Get(key string) (string, bool, error) {
 	}
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	if val, ok := t.memtable[key]; ok {
-		if val == tombstoneValue {
+	if rec, ok := t.memtable.GetRecord(key); ok {
+		if rec.Tombstone {
 			return "", false, nil
 		}
-		return val, true, nil
+		return string(rec.Value), true, nil
 	}
 	for level := 0; level < len(t.levels); level++ {
 		for _, path := range t.levels[level] {
@@ -73,15 +65,15 @@ func (t *LSMTree) Get(key string) (string, bool, error) {
 			if err != nil {
 				return "", false, err
 			}
-			val, ok, err := table.Get(key)
+			kv, ok, err := table.Get(key)
 			if err != nil {
 				return "", false, err
 			}
 			if ok {
-				if val == tombstoneValue {
+				if kv.Tombstone {
 					return "", false, nil
 				}
-				return val, true, nil
+				return kv.Value, true, nil
 			}
 		}
 	}
@@ -94,50 +86,37 @@ func (t *LSMTree) RangeScan(keyFrom, keyTo string) ([]KV, error) {
 	}
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	merged := make(map[string]string)
-	for key, value := range t.memtable {
-		if key >= keyFrom && key < keyTo {
-			merged[key] = value
-		}
-	}
+
+	var iters []mergeSource
+
+	memIter := t.memtable.RangeScanIter(keyFrom, keyTo)
+	defer memIter.Close()
+	iters = append(iters, mergeSource{iter: &memIterWrapper{memIter}, priority: 0})
+
+	priority := 1
 	for level := 0; level < len(t.levels); level++ {
 		for _, path := range t.levels[level] {
 			table, err := t.getTable(path)
 			if err != nil {
 				return nil, err
 			}
-			iter := table.RangeScan(keyFrom, keyTo)
-			for {
-				entry, ok, err := iter.Next()
-				if err != nil {
-					return nil, err
-				}
-				if !ok {
-					break
-				}
-				if _, exists := merged[entry.Key]; !exists {
-					merged[entry.Key] = entry.Value
-				}
-			}
+			ssIter := table.RangeScan(keyFrom, keyTo)
+			iters = append(iters, mergeSource{iter: &ssIterWrapper{ssIter}, priority: priority})
+			priority++
 		}
 	}
-	keys := make([]string, 0, len(merged))
-	for key := range merged {
-		if merged[key] == tombstoneValue {
-			continue
-		}
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	result := make([]KV, 0, len(keys))
-	for _, key := range keys {
-		result = append(result, KV{Key: key, Value: merged[key]})
-	}
-	return result, nil
+
+	return kWayMerge(iters)
 }
 
 func (t *LSMTree) Delete(key string) error {
-	return t.Insert(key, tombstoneValue)
+	if t == nil {
+		return fmt.Errorf("lsm tree is nil")
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.memtable.Delete(key)
+	return nil
 }
 
 func (t *LSMTree) Flush() error {
@@ -150,15 +129,15 @@ func (t *LSMTree) Flush() error {
 }
 
 func (t *LSMTree) flushLocked() error {
-	if len(t.memtable) == 0 {
+	if t.memtable.Len() == 0 {
 		return nil
 	}
 
-	items := make([]KV, 0, len(t.memtable))
-	for key, value := range t.memtable {
-		items = append(items, KV{Key: key, Value: value})
-	}
-	sort.Slice(items, func(i, j int) bool { return items[i].Key < items[j].Key })
+	var items []KV
+	t.memtable.Range(func(rec Record) bool {
+		items = append(items, KV{Key: rec.Key, Value: string(rec.Value), Tombstone: rec.Tombstone})
+		return true
+	})
 
 	if len(t.levels) == 0 {
 		t.levels = append(t.levels, []string{})
@@ -172,8 +151,7 @@ func (t *LSMTree) flushLocked() error {
 
 	t.levels[0] = append([]string{path}, t.levels[0]...)
 
-	t.memtable = map[string]string{}
-	t.memSize = 0
+	t.memtable.Clear()
 
 	return t.maybeCompact(0)
 }
@@ -183,7 +161,7 @@ func (t *LSMTree) compactLevel(level int) error {
 		return nil
 	}
 
-	merged := make(map[string]string)
+	merged := make(map[string]KV)
 	for _, path := range t.levels[level] {
 		table, err := t.getTable(path)
 		if err != nil {
@@ -191,22 +169,22 @@ func (t *LSMTree) compactLevel(level int) error {
 		}
 		iter := table.Iterator()
 		for {
-			entry, ok, err := iter.Next()
+			kv, ok, err := iter.Next()
 			if err != nil {
 				return err
 			}
 			if !ok {
 				break
 			}
-			if _, exists := merged[entry.Key]; !exists {
-				merged[entry.Key] = entry.Value
+			if _, exists := merged[kv.Key]; !exists {
+				merged[kv.Key] = kv
 			}
 		}
 	}
 
 	entries := make([]KV, 0, len(merged))
-	for key, value := range merged {
-		entries = append(entries, KV{Key: key, Value: value})
+	for _, kv := range merged {
+		entries = append(entries, kv)
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Key < entries[j].Key })
 
