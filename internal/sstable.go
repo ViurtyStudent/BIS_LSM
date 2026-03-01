@@ -11,8 +11,9 @@ import (
 const defaultFalsePositiveRate = 0.01
 
 type KV struct {
-	Key   string
-	Value string
+	Key       string
+	Value     string
+	Tombstone bool
 }
 
 type IndexEntry struct {
@@ -40,7 +41,7 @@ func WriteSSTable(path string, items []KV) error {
 	}
 	defer file.Close()
 	for _, item := range items {
-		if err := writeRecord(file, item.Key, item.Value); err != nil {
+		if err := writeRecord(file, item); err != nil {
 			return err
 		}
 	}
@@ -81,21 +82,21 @@ func (s *SSTable) Close() error {
 	return err
 }
 
-func (s *SSTable) Get(key string) (string, bool, error) {
+func (s *SSTable) Get(key string) (KV, bool, error) {
 	if s == nil {
-		return "", false, nil
+		return KV{}, false, nil
 	}
 
 	if s.file == nil {
-		return "", false, os.ErrClosed
+		return KV{}, false, os.ErrClosed
 	}
 
 	if len(s.index) == 0 {
-		return "", false, nil
+		return KV{}, false, nil
 	}
 
 	if s.bloom != nil && !s.bloom.Check(key) {
-		return "", false, nil
+		return KV{}, false, nil
 	}
 
 	pos := sort.Search(len(s.index), func(i int) bool {
@@ -103,15 +104,15 @@ func (s *SSTable) Get(key string) (string, bool, error) {
 	})
 
 	if pos >= len(s.index) || s.index[pos].Key != key {
-		return "", false, nil
+		return KV{}, false, nil
 	}
 
-	_, value, err := readRecordAt(s.file, s.index[pos].Offset)
+	kv, err := readRecordAt(s.file, s.index[pos].Offset)
 	if err != nil {
-		return "", false, err
+		return KV{}, false, err
 	}
 
-	return value, true, nil
+	return kv, true, nil
 }
 
 func (s *SSTable) RangeScan(keyFrom, keyTo string) *SSTableIterator {
@@ -122,7 +123,7 @@ func (s *SSTable) RangeScan(keyFrom, keyTo string) *SSTableIterator {
 		return s.index[i].Key >= keyFrom
 	})
 	end := sort.Search(len(s.index), func(i int) bool {
-		return s.index[i].Key > keyTo
+		return s.index[i].Key >= keyTo
 	})
 	return &SSTableIterator{table: s, start: start, end: end, curr: start}
 }
@@ -140,63 +141,67 @@ func (it *SSTableIterator) Next() (KV, bool, error) {
 		return KV{}, false, nil
 	}
 	entry := it.table.index[it.curr]
-	key, value, err := readRecordAt(it.table.file, entry.Offset)
+	kv, err := readRecordAt(it.table.file, entry.Offset)
 	if err != nil {
 		return KV{}, false, err
 	}
 	it.curr++
-	return KV{Key: key, Value: value}, true, nil
+	return kv, true, nil
 }
 
-func readRecordAt(file *os.File, offset int64) (string, string, error) {
-	header := make([]byte, 8)
+func readRecordAt(file *os.File, offset int64) (KV, error) {
+	header := make([]byte, 9)
 
 	if _, err := file.ReadAt(header, offset); err != nil {
-		return "", "", err
+		return KV{}, err
 	}
 
 	keyLen := binary.BigEndian.Uint32(header[:4])
-	valueLen := binary.BigEndian.Uint32(header[4:])
+	valueLen := binary.BigEndian.Uint32(header[4:8])
+	tombstone := header[8] != 0
 
 	keyBuf := make([]byte, keyLen)
 	valBuf := make([]byte, valueLen)
 
-	if _, err := file.ReadAt(keyBuf, offset+8); err != nil {
-		return "", "", err
+	if _, err := file.ReadAt(keyBuf, offset+9); err != nil {
+		return KV{}, err
 	}
 
-	if _, err := file.ReadAt(valBuf, offset+8+int64(keyLen)); err != nil {
-		return "", "", err
+	if _, err := file.ReadAt(valBuf, offset+9+int64(keyLen)); err != nil {
+		return KV{}, err
 	}
 
-	return string(keyBuf), string(valBuf), nil
+	return KV{Key: string(keyBuf), Value: string(valBuf), Tombstone: tombstone}, nil
 }
 
 func readHeader(file *os.File) (uint32, uint32, error) {
-	var header [8]byte
+	var header [9]byte
 	if _, err := io.ReadFull(file, header[:]); err != nil {
 		return 0, 0, err
 	}
 	keyLen := binary.BigEndian.Uint32(header[:4])
-	valueLen := binary.BigEndian.Uint32(header[4:])
+	valueLen := binary.BigEndian.Uint32(header[4:8])
 	return keyLen, valueLen, nil
 }
 
-func writeRecord(file *os.File, key, value string) error {
-	keyLen := uint32(len(key))
-	valueLen := uint32(len(value))
+func writeRecord(file *os.File, kv KV) error {
+	keyLen := uint32(len(kv.Key))
+	valueLen := uint32(len(kv.Value))
 
-	var header [8]byte
+	var header [9]byte
 	binary.BigEndian.PutUint32(header[:4], keyLen)
-	binary.BigEndian.PutUint32(header[4:], valueLen)
+	binary.BigEndian.PutUint32(header[4:8], valueLen)
+	if kv.Tombstone {
+		header[8] = 1
+	}
 
 	if _, err := file.Write(header[:]); err != nil {
 		return err
 	}
-	if _, err := file.Write([]byte(key)); err != nil {
+	if _, err := file.Write([]byte(kv.Key)); err != nil {
 		return err
 	}
-	_, err := file.Write([]byte(value))
+	_, err := file.Write([]byte(kv.Value))
 	return err
 }
 
